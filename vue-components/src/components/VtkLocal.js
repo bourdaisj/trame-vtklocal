@@ -12,6 +12,7 @@ import {
 
 import "@kitware/vtk-wasm/style.css";
 import { RemoteSession } from "@kitware/vtk-wasm/remote";
+import { createWasmLoader, createInstantiatorProxy } from "@kitware/vtk-wasm/vtk"
 
 const WASM_HANDLERS = {};
 
@@ -66,6 +67,9 @@ export default {
     emitMemory: {
       type: Boolean,
     },
+    offloadDataLoadingToClient: {
+      type: Object,
+    },
     verbosity: {
       type: Object,
       default: () => ({
@@ -106,6 +110,11 @@ export default {
       WASM_HANDLERS[props.useHandler] = new RemoteSession();
     }
 
+    let local_only_session = null;
+    let local_only_session_wasm_module = null;
+    let local_only_vtk = null;
+    let local_only_object_id = null;
+
     const trame = inject("trame");
     const wasmURL = trame.state.get("__trame_vtklocal_wasm_url");
     const wasmBaseName = trame.state.get("__trame_vtklocal_wasm_base_name");
@@ -118,6 +127,86 @@ export default {
       ? WASM_HANDLERS[props.useHandler]
       : new RemoteSession();
     let subscription = null;
+
+    /**
+     * fetch files from the network
+     * @param {*} file_name 
+     * @returns 
+     */
+    async function fetchDataFiles(file_url) {
+      return fetch(file_url).then((r) => r.arrayBuffer()).then(b => new File([b], "fetched_file"))
+    }
+
+    /**
+     * Write the provided file to the WASM module memory
+     * @param {*} file 
+     * @returns 
+     */
+    async function writeFileToWASMMemory(file, wasm_module) {
+        // const wasm_module = window.standalone_wasm_module;
+        // if (!wasm_module) return;
+        const file_name = file.name;
+
+        const fd = wasm_module.FS.open(`/${file_name}`, 'w');
+        const reader = file.stream().getReader();
+
+        let offset = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          wasm_module.FS.write(fd, value, 0, value.length, offset);
+          offset += value.length;
+        }
+        wasm_module.FS.close(fd);
+
+        console.info("file registered to wasm memory: ", file_name);
+
+        return file_name;
+    }
+
+    if (props.offloadDataLoadingToClient) {
+      const { class_name_to_patch, vtk_reader_to_use, data_file_url } = props.offloadDataLoadingToClient;
+      const fetching_data_files = fetchDataFiles(data_file_url);
+
+      const loader = createWasmLoader();
+      loader.load(wasmURL, {}, "vtk").then(async () => {
+        local_only_session = loader.createStandaloneSession();
+        local_only_session_wasm_module = loader.getWasmInstance(wasmURL);
+
+        const writing_file_to_wasm_memory = fetching_data_files.then((file) => writeFileToWASMMemory(file, local_only_session_wasm_module));
+
+        const vtkProxyCache = new WeakMap();
+        const idToRef = new Map();
+        local_only_vtk = createInstantiatorProxy(local_only_session, vtkProxyCache, idToRef);
+        
+        local_only_object_id = await writing_file_to_wasm_memory.then(async (file_name) => {
+          const reader = local_only_vtk[vtk_reader_to_use]();
+          reader.SetFileName(`/${file_name}`);
+          await reader.update();
+          const output = await reader.GetOutput();
+
+          let local_only_id = output.id;
+          
+          //! ----------- specific VTK pipeline for volumes
+          if (class_name_to_patch === "vtkImageData") {
+            const image_cast = local_only_vtk.vtkImageCast();
+            image_cast.SetInputData(output);
+            await image_cast.update();
+            const casted_image = await image_cast.GetOutput();
+
+            local_only_id = casted_image.id;
+          }
+          
+          return local_only_id;
+        });
+      });
+    }
+
+    /**
+     * list the blob hashes that comes from the remote session - the "reguler" blob hashes
+     */
+    let remote_hashes = [];
+
     const progress = reactive({
       active: false,
       tsStart: 0,
@@ -188,10 +277,66 @@ export default {
     }
 
     // network connector ------------------------------------------------------
+    let id_counter = 999;
+    function getNextId() {
+      id_counter += 1;
+      return id_counter;
+    }
 
+    async function register_state(state, id) {
+      state.Id = id;
+      await wasmManager.sceneManager.registerState(wasmManager.stateDecorator(JSON.stringify(state)));
+    }
+  
     async function netFetchState(vtkId) {
       const session = client.getConnection().getSession();
       return await session.call("vtklocal.get.state", [vtkId]);
+    }
+
+    async function registerLocalOnlyStateIntoRemoteSession(local_only_id) {
+      // allocate a fresh ID for the new remote session state
+      const new_remote_id = getNextId();
+
+      const local_state = local_only_session.get(local_only_id);
+      
+      for (const [prop_name, prop_value] of Object.entries(local_state)) {
+        if (prop_value && prop_value.Id) {
+          local_state[prop_name].Id  = await registerLocalOnlyStateIntoRemoteSession(prop_value.Id)
+        }
+
+        if (Array.isArray(prop_value) && prop_value.every(obj => obj.Id)) {
+          for (const obj of prop_value) {
+            obj.Id = await registerLocalOnlyStateIntoRemoteSession(obj.Id)
+          }
+        }
+      }
+      
+      await register_state(local_state, new_remote_id);
+
+      return new_remote_id;
+    }
+
+
+    async function proxyNetFetchState(vtkId) {
+      const remote_state = JSON.parse(await netFetchState(vtkId));
+
+      if (remote_state.ClassName !== props.offloadDataLoadingToClient.class_name_to_patch || remote_state.Id !== props.offloadDataLoadingToClient.data_object_placeholder_wasm_id) {
+        return JSON.stringify(remote_state);
+      }
+
+      const local_id = local_only_object_id;
+      const remote_id = props.offloadDataLoadingToClient.data_object_placeholder_wasm_id;
+
+      const local_only_state = local_only_session.get(local_id);
+      local_only_state.Id = remote_id;
+
+      for (const [prop_name, prop_value] of Object.entries(local_only_state)) {
+        if (prop_value && prop_value.Id) {
+          const local_only_id = local_only_state[prop_name].Id;
+          local_only_state[prop_name].Id = await registerLocalOnlyStateIntoRemoteSession(local_only_id);
+        }
+      }
+      return JSON.stringify(local_only_state);
     }
 
     async function netFetchBlob(hash) {
@@ -204,9 +349,50 @@ export default {
       return array;
     }
 
+    async function proxyNetFetchBlob(hash) {
+      if (remote_hashes.includes(hash)) {
+        return await netFetchBlob(hash);
+      }
+
+      return local_only_session.getBlob(hash);
+    }
+
     async function netFetchStatus(vtkId) {
       const session = client.getConnection().getSession();
       return await session.call("vtklocal.get.status", [vtkId]);
+    }
+
+    /**
+     * Get the status of the local only session
+     * @param {*} obj_id 
+     * @returns 
+     */
+    async function getClientOnlySessionStatus(obj_id) {
+      const ids_mtimes = [];
+      const hashes = [];
+
+      for (const id of local_only_session.getAllDependencies(obj_id)) {
+        const mtime = local_only_session.get(id).MTime;
+        ids_mtimes.push([id, mtime]);
+
+        hashes.push(...local_only_session.getObjectBlobHashes(id));
+      }
+
+      return {
+        ids: ids_mtimes,
+        hashes
+      }
+    }
+
+    async function proxyNetFetchStatus(vtkId) {
+      const status = await netFetchStatus(vtkId);
+
+      const local_status = await getClientOnlySessionStatus(local_only_object_id);
+      remote_hashes = status["hashes"];
+
+      // Register the client-only hashes too
+      status["hashes"] = [...remote_hashes, ...local_status["hashes"]]
+      return status;
     }
 
     // Subscription handling --------------------------------------------------
@@ -269,6 +455,12 @@ export default {
       }
 
       await wasmManager.update(props.renderWindow, bindCanvas);
+
+      const rw = getVtkObject(props.renderWindow);
+      const renderers = await rw.GetRenderers()
+      const renderer = await renderers.GetFirstRenderer();
+      await renderer.ResetCamera();
+
       emit("updated");
       checkMemory();
     }
@@ -310,8 +502,11 @@ export default {
     // Life Cycles ------------------------------------------------------------
 
     onMounted(async () => {
-      // console.log("vtkLocal::mounted");
-      wasmManager.bindNetwork(netFetchState, netFetchBlob, netFetchStatus);
+      if (props.offloadDataLoadingToClient) {
+        wasmManager.bindNetwork(proxyNetFetchState, proxyNetFetchBlob, proxyNetFetchStatus);
+      } else {
+        wasmManager.bindNetwork(netFetchState, netFetchBlob, netFetchStatus);
+      }
       if (!wasmManager.loaded) {
         wasmLoading.value = true;
         try {

@@ -149,6 +149,7 @@ class LocalView(HtmlElement):
             ("progress_enabled", "progressEnabled"),
             ("progress_delay", "progressDelay"),
             ("emit_memory", "emitMemory"),
+            ("offload_data_loading_to_client", "offloadDataLoadingToClient")
         ]
         self._event_names += [
             "updated",
